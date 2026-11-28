@@ -1,4 +1,4 @@
-"""GUBA Shield - Android app (Kivy), v1.
+"""GUBA Defense - Android app (Kivy), v5.
 
 Dark "security console" look: rounded cards, gradient buttons, vector icons drawn in code,
 a risk meter for scan results, category sections on the home screen.
@@ -1646,7 +1646,7 @@ def build_settings(page):
                     if ok else "Could not open the settings page. Open Android Settings > Apps > GUBA > "
                     "Permissions > Files and media > Allow management of all files.", "orange")
 
-    out.message("GUBA Shield for Android. No ads, no trackers. Link, hash and breach checks use the "
+    out.message("GUBA Defense for Android. No ads, no trackers. Link, hash and breach checks use the "
                 "internet; everything else works offline.")
     lang_row = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
     en_btn = GradientButton("English", lambda: APP.restyle(lang="en"), kind="primary" if not i18n.is_ar() else "ghost")
@@ -2775,450 +2775,7 @@ def build_quiz(page):
     page.add_widget(out)
 
 
-import shieldcore as sc
-
-
-def ask_permissions(*names) -> bool:
-    """Ask Android for runtime permissions (full names). Returns False when not on Android."""
-    if platform != "android":
-        return False
-    try:
-        from android.permissions import request_permissions
-        request_permissions([n if "." in n else "android.permission." + n for n in names])
-        return True
-    except Exception:
-        return False
-
-
-def settings_grid(items):
-    """Two-column grid of ghost buttons that open Android settings pages."""
-    grid = GridLayout(cols=2, spacing=dp(10), size_hint_y=None)
-    grid.bind(minimum_height=grid.setter("height"))
-    for label, action in items:
-        grid.add_widget(GradientButton(label, lambda a=action: sc.open_settings(a), kind="ghost"))
-    return grid
-
-
-def ai_explain(out, summary: str):
-    """Send a findings summary to the AI analyst and show its plain-language explanation."""
-    key = core.load_settings().get("ai_key", "")
-    if not key:
-        return out.message("Add your free Gemini key in Settings > AI key first.", "orange")
-    out.message("Thinking...")
-    ask = ("You are a mobile security analyst. A scan of an Android phone found the items below. Explain in simple words "
-           "what is worrying, what is probably normal, and the exact steps to take. Be brief.\n\n" + summary[:6000])
-    if i18n.is_ar():
-        ask += "\n\nReply in Egyptian Arabic."
-
-    def done(res, err):
-        if err:
-            return out.message(str(err) if isinstance(err, ValueError) else f"Failed: {type(err).__name__}", "red")
-        out.show([escape_markup(res), "", paint("AI can be wrong. Treat it as a second opinion.", "grey")])
-
-    run_bg(lambda: core.ai_ask(ask, key), done)
-
-
-def risk_lines(ranked, floor=20, limit=8, with_vt=False):
-    lines, summary = [], []
-    for a in ranked[:limit]:
-        if a["score"] < floor:
-            break
-        name, _ = severity(a["score"])
-        extra = ""
-        if with_vt and a.get("vt"):
-            extra = f"  VT {a['vt'][0]}/{a['vt'][1]}"
-        lines.append(bullet(name, f"{a['name'][:28]}  ({a['score']}){extra}", True))
-        lines += [paint(r, "grey") for r in a["reasons"][:3]]
-        summary.append(f"{a['name']} ({a['package']}) score {a['score']}: " + "; ".join(a["reasons"][:4]))
-    return lines, summary
-
-
-def build_spy(page):
-    out = ResultCard()
-    state = {"pkg": "", "summary": ""}
-
-    def hunt():
-        out.message("Checking special accesses and every installed app...")
-
-        def work():
-            apps = sc.list_apps_detailed()
-            return sc.analyze_spyware(apps, sc.collect_device_state()), len(apps)
-
-        def done(res, err):
-            if err:
-                return out.message(str(err) if isinstance(err, ValueError) else f"Failed: {type(err).__name__}", "orange")
-            (overall, ranked), total = res
-            lines, summary = risk_lines(ranked)
-            state["pkg"] = ranked[0]["package"] if ranked and ranked[0]["score"] >= 20 else ""
-            state["summary"] = "\n".join(summary)
-            if not lines:
-                lines.append(bullet("green", "No app shows stalkerware signs. Good."))
-            lines += ["", paint(f"{total} user apps checked. Signs are not proof: password managers and screen readers "
-                                "also use these accesses. Remove what you did not install yourself.", "grey")]
-            out.show(lines, meter=(overall, "SPYWARE LIKELY" if overall >= 60 else "SUSPICIOUS" if overall >= 30 else
-                                   "LOOKS CLEAN", "spyware signs"))
-
-        run_bg(work, done)
-
-    def suspect():
-        if not state["pkg"]:
-            return out.message("Run the hunt first. Nothing suspicious to open yet.", "orange")
-        sc.open_settings("android.settings.APPLICATION_DETAILS_SETTINGS", state["pkg"])
-
-    def explain():
-        if not state["summary"]:
-            return out.message("Run the hunt first.", "orange")
-        ai_explain(out, state["summary"])
-
-    out.message("Finds apps that spy: hidden apps, screen readers, notification readers, device admins and look-alike stalkerware.")
-    page.add_widget(panel(GradientButton("Hunt for spyware", hunt),
-                          GradientButton("Open the top suspect's settings", suspect, kind="ghost"),
-                          GradientButton("Explain with AI", explain, kind="ghost")))
-    page.add_widget(panel(Txt("CHECK ACCESSES YOURSELF", size=11, color=MUTED, bold=True),
-                          settings_grid([("Accessibility", "android.settings.ACCESSIBILITY_SETTINGS"),
-                                         ("Notification access", "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"),
-                                         ("Security and admins", "android.settings.SECURITY_SETTINGS"),
-                                         ("All apps", "android.settings.APPLICATION_SETTINGS")])))
-    page.add_widget(out)
-
-
-def build_virus(page):
-    out = ResultCard()
-    state = {"summary": ""}
-
-    def scan_apps_now():
-        out.message("Scanning apps...")
-
-        def progress(n, total):
-            if n == -1:
-                Clock.schedule_once(lambda dt: out.message(f"Asking VirusTotal about {total}..."))
-            else:
-                Clock.schedule_once(lambda dt: out.message(f"Scanning app {n} of {total}..."))
-
-        def work():
-            apps = sc.list_apps_detailed()
-            return sc.scan_apps(apps, sc.collect_device_state(), progress=progress), len(apps)
-
-        def done(res, err):
-            if err:
-                return out.message(str(err) if isinstance(err, ValueError) else f"Failed: {type(err).__name__}", "orange")
-            (overall, ranked), total = res
-            lines, summary = risk_lines(ranked, with_vt=True)
-            state["summary"] = "\n".join(summary)
-            if not lines:
-                lines.append(bullet("green", "No malware signs found in your apps."))
-            tip = "" if core.VT_API_KEY else " Add a VirusTotal key in Settings for cloud checks of the riskiest apps."
-            lines += ["", paint(f"{total} apps scanned by behavior and APK contents.{tip}", "grey")]
-            out.show(lines, meter=(overall, "MALWARE LIKELY" if overall >= 60 else "REVIEW" if overall >= 30 else "CLEAN",
-                                   "malware signs"))
-
-        run_bg(work, done)
-
-    def scan_files_now():
-        out.message("Scanning download folders...")
-
-        def done(res, err):
-            if err:
-                return out.message(f"Failed: {type(err).__name__}", "red")
-            lines = []
-            for r in res[:10]:
-                name, _ = severity(r["score"])
-                lines.append(bullet(name, f"{os.path.basename(r['path'])[:34]}  ({r['score']})", True))
-                lines += [paint(t, "grey") for t in r["reasons"][:2]]
-            if not lines:
-                lines.append(bullet("green", "No APK or program files found in downloads."))
-            state["summary"] = "\n".join(f"{os.path.basename(r['path'])} score {r['score']}: " + "; ".join(r["reasons"]) for r in res[:10])
-            top = max([r["score"] for r in res] or [0])
-            out.show(lines, meter=(top, "DANGEROUS FILE" if top >= 60 else "REVIEW" if top >= 30 else "CLEAN", "file risk"))
-
-        run_bg(sc.scan_download_folders, done)
-
-    def explain():
-        if not state["summary"]:
-            return out.message("Run a scan first.", "orange")
-        ai_explain(out, state["summary"])
-
-    out.message("Antivirus scan: app behavior, APK contents and VirusTotal for the riskiest ones. Nothing is uploaded except file fingerprints.")
-    page.add_widget(panel(GradientButton("Scan installed apps", scan_apps_now),
-                          GradientButton("Scan download folders", scan_files_now, kind="ghost"),
-                          GradientButton("Explain with AI", explain, kind="ghost")))
-    page.add_widget(out)
-
-
-def build_spam(page):
-    out = ResultCard()
-    num = Field("Phone number to always flag")
-    state = {"summary": ""}
-
-    def blocked():
-        return core.load_settings().get("blocked_numbers", [])
-
-    def allow():
-        ok = ask_permissions("READ_SMS", "POST_NOTIFICATIONS")
-        out.message("Choose Allow in the Android dialog, then tap Scan my inbox." if ok else
-                    "SMS access works on Android only.", "green" if ok else "grey")
-
-    def scan():
-        out.message("Reading your messages on this phone...")
-
-        def done(res, err):
-            if err:
-                return out.message(str(err) if isinstance(err, ValueError) else f"Failed: {type(err).__name__}", "orange")
-            counts, flagged = res
-            lines = []
-            for m in flagged[:8]:
-                name, _ = severity(m["score"])
-                lines.append(bullet(name, f"{m['verdict']}  {m['sender'][:22]}  ({m['score']})", True))
-                lines.append(paint("     " + escape_markup(m["body"][:90].replace("\n", " ")), "grey"))
-                lines += [paint(r, "grey") for r in m["reasons"][:2]]
-            if not lines:
-                lines.append(bullet("green", "No spam or scam found in your recent messages."))
-            state["summary"] = "\n".join(f"{m['sender']}: {m['body'][:200]}" for m in flagged[:6])
-            lines += ["", paint(f"{sum(counts.values())} messages checked: {counts['SCAM']} scam, {counts['SPAM']} spam, "
-                                f"{counts['BLOCKED']} from blocked numbers.", "grey"),
-                      paint("Android lets only the default SMS app stop a message. GUBA warns you; do not click links in flagged ones.", "grey")]
-            worst = max([m["score"] for m in flagged] or [0])
-            out.show(lines, meter=(worst, "SCAM FOUND" if worst >= 55 else "SPAM FOUND" if worst >= 30 else "INBOX CLEAN",
-                                   "worst message"))
-
-        run_bg(lambda: sc.scan_inbox(sc.read_inbox(150), blocked()), done)
-
-    def add():
-        n = num.text.strip()
-        if not n:
-            return
-        s = core.load_settings()
-        lst = s.get("blocked_numbers", [])
-        if n not in lst:
-            lst.append(n)
-        s["blocked_numbers"] = lst[-200:]
-        core.save_settings(s)
-        num.text = ""
-        out.message(f"Added. {len(lst)} number(s) on your list.", "green")
-
-    def clear():
-        s = core.load_settings()
-        s["blocked_numbers"] = []
-        core.save_settings(s)
-        out.message("Block list cleared.", "green")
-
-    def explain():
-        if not state["summary"]:
-            return out.message("Scan your inbox first.", "orange")
-        ai_explain(out, state["summary"])
-
-    out.message("Finds scam and spam SMS in your inbox. Everything is analysed on this phone.")
-    page.add_widget(panel(GradientButton("Allow SMS access", allow, kind="ghost"),
-                          GradientButton("Scan my inbox", scan),
-                          GradientButton("Explain with AI", explain, kind="ghost")))
-    page.add_widget(panel(Txt("ALWAYS FLAG THESE NUMBERS", size=11, color=MUTED, bold=True), num,
-                          GradientButton("Add to list", add), GradientButton("Clear list", clear, kind="ghost")))
-    page.add_widget(out)
-
-
-def live_start() -> bool:
-    if platform != "android":
-        return False
-    try:
-        from android import AndroidService
-        AndroidService("GUBA Shield", "Live protection is on").start(str(core.DATA_DIR))
-        return True
-    except Exception:
-        return False
-
-
-def live_stop() -> bool:
-    if platform != "android":
-        return False
-    try:
-        from android import AndroidService
-        AndroidService("GUBA Shield", "").stop()
-        return True
-    except Exception:
-        return False
-
-
-def build_live(page):
-    out = ResultCard()
-    status = Chip()
-    cfg = sc.live_settings()
-
-    def save(key, value):
-        s = core.load_settings()
-        s[key] = value
-        core.save_settings(s)
-
-    def paint_status():
-        on = sc.live_settings()["on"]
-        status.set("LIVE" if on else "OFF", GOOD_C if on else DIM)
-
-    def refresh(*_):
-        ev = list(reversed(sc.load_events()))[:14]
-        lines = []
-        for e in ev:
-            name = {"sms": "orange", "file": "orange", "app": "yellow", "error": "red"}.get(e["kind"], "grey")
-            if e["score"] >= 60:
-                name = "red"
-            lines.append(bullet(name, f"{sc.ago(e['t'])}  {e['title']}", True))
-            if e["detail"]:
-                lines.append(paint("     " + escape_markup(e["detail"][:110]), "grey"))
-        if not lines:
-            lines.append(paint("No events yet. Alerts appear here and as notifications.", "grey"))
-        out.show(lines)
-        paint_status()
-
-    def turn_on():
-        ask_permissions("READ_SMS", "POST_NOTIFICATIONS")
-        save("live_on", True)
-        ok = live_start()
-        if not ok:
-            save("live_on", False)
-            out.message("Live protection runs on Android only.", "orange")
-        else:
-            Clock.schedule_once(refresh, 1.5)
-        paint_status()
-
-    def turn_off():
-        save("live_on", False)
-        live_stop()
-        sc.add_event("info", "Live Shield stopped", "Turned off by you")
-        refresh()
-
-    def clear():
-        sc.clear_events()
-        refresh()
-
-    rows = [("Watch new SMS (scam and spam)", "live_sms", cfg["sms"]),
-            ("Watch new downloads (APK and programs)", "live_downloads", cfg["downloads"]),
-            ("Watch newly installed apps", "live_apps", cfg["apps"])]
-    toggles = [ToggleRow(t, lambda k=k, r=None: None, checked=v) for t, k, v in rows]
-    for (t, k, v), row in zip(rows, toggles):
-        row.on_change = lambda k=k, row=row: save(k, row.checked)
-
-    head = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(10))
-    head.add_widget(Txt("STATUS", size=11, color=MUTED, bold=True))
-    head.add_widget(status)
-    page.add_widget(panel(head, GradientButton("Turn ON live protection", turn_on),
-                          GradientButton("Turn OFF", turn_off, kind="ghost"),
-                          GradientButton("Battery settings (allow background)", lambda: sc.open_settings(
-                              "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"), kind="ghost")))
-    for row in toggles:
-        page.add_widget(row)
-    page.add_widget(panel(Txt("EVENT LOG", size=11, color=MUTED, bold=True), out,
-                          GradientButton("Refresh", refresh, kind="ghost"), GradientButton("Clear log", clear, kind="ghost")))
-    ticker = {"ev": None}
-
-    def on_enter():
-        refresh()
-        ticker["ev"] = Clock.schedule_interval(refresh, 6)
-
-    def on_leave():
-        if ticker["ev"] is not None:
-            ticker["ev"].cancel()
-            ticker["ev"] = None
-
-    page.on_enter, page.on_leave = on_enter, on_leave
-
-
-
-def build_health(page):
-    out = ResultCard()
-
-    def check():
-        out.message("Checking this phone...")
-
-        def work():
-            info = sc.collect_health()
-            try:
-                apps, st = sc.list_apps_detailed(), sc.collect_device_state()
-            except Exception:
-                apps, st = [], {}
-            return sc.analyze_health(info, apps, st), info
-
-        def done(res, err):
-            if err:
-                return out.message(str(err) if isinstance(err, ValueError) else f"Failed: {type(err).__name__}", "orange")
-            (risk, problems, goods), info = res
-            lines = [paint("Android  ", "grey") + paint(str(info["release"]), "white", True)]
-            if info["patch"]:
-                lines.append(paint("Update   ", "grey") + paint(info["patch"], "white"))
-            lines.append("")
-            for pts, txt in problems:
-                lines.append(bullet(points_color(pts), txt))
-            for g in goods:
-                lines.append(bullet("green", g))
-            out.show(lines, meter=(risk, "WEAK" if risk >= 50 else "FAIR" if risk >= 20 else "HEALTHY", "phone weakness"))
-
-        run_bg(work, done)
-
-    out.message("A health check of this phone: screen lock, updates, debugging, encryption and signs of root.")
-    page.add_widget(panel(GradientButton("Check my phone", check)))
-    page.add_widget(panel(Txt("FIX IT YOURSELF", size=11, color=MUTED, bold=True),
-                          settings_grid([("Security settings", "android.settings.SECURITY_SETTINGS"),
-                                         ("Developer options", "android.settings.APPLICATION_DEVELOPMENT_SETTINGS"),
-                                         ("About phone", "android.settings.DEVICE_INFO_SETTINGS"),
-                                         ("Wi-Fi settings", "android.settings.WIFI_SETTINGS")])))
-    page.add_widget(out)
-
-
-def build_permradar(page):
-    out = ResultCard()
-    cache = {"apps": None}
-
-    def show(label):
-        short = sc.RADAR_PERMS[label]
-        out.message("Reading permissions...")
-
-        def work():
-            if cache["apps"] is None:
-                cache["apps"] = sc.list_apps_detailed()
-            return sc.permission_radar(cache["apps"], short)
-
-        def done(rows, err):
-            if err:
-                return out.message(str(err) if isinstance(err, ValueError) else f"Failed: {type(err).__name__}", "orange")
-            lines = [paint(label, "cyan", True), ""]
-            for r in rows[:25]:
-                lines.append(bullet("orange" if r["side"] else "yellow", r["name"][:30], r["side"]) +
-                             (paint("  not from a store", "grey") if r["side"] else ""))
-            if not rows:
-                lines.append(bullet("green", "No user app holds this permission."))
-            lines += ["", paint("Only permissions you granted. Remove it in the app's settings if you do not need it.", "grey")]
-            worst = sum(1 for r in rows if r["side"])
-            out.show(lines, meter=(min(100, worst * 35 + len(rows) * 3), "REVIEW" if rows else "NONE", "exposure"))
-
-        run_bg(work, done)
-
-    grid = GridLayout(cols=2, spacing=dp(10), size_hint_y=None)
-    grid.bind(minimum_height=grid.setter("height"))
-    for label in sc.RADAR_PERMS:
-        grid.add_widget(GradientButton(label, lambda lab=label: show(lab), kind="ghost"))
-    out.message("See which apps can use your camera, microphone, location, SMS and more.")
-    page.add_widget(panel(grid))
-    page.add_widget(out)
-
-
-
-core.protection_checklist = sc.shield_checklist
-
-
 TOOLS = [
-    ("Spyware Hunter", "Find hidden spies", "Finds stalkerware: hidden apps, screen readers, notification readers and device admins.",
-     "radar", "Shield", build_spy, "spy"),
-    ("Virus Scan", "Antivirus for apps and files", "Scans installed apps and download folders by behavior and VirusTotal.",
-     "shield", "Shield", build_virus, "virus"),
-    ("Spam Shield", "Scam and spam SMS", "Finds scam and spam messages in your SMS inbox and flags the numbers.",
-     "chat", "Shield", build_spam, "spam"),
-    ("Live Shield", "Protection in the background", "A background guard that alerts you about scam SMS, risky downloads and new apps.",
-     "alert", "Shield", build_live, "live"),
-    ("Device Health", "Is your phone weak?", "Checks screen lock, updates, USB debugging, encryption and signs of root.",
-     "lock", "Shield", build_health, "health"),
-    ("Permission Radar", "Who can use your camera?", "Lists the apps that can use your camera, microphone, location, SMS, contacts and call log.",
-     "radar", "Shield", build_permradar, "permradar"),
-    ("Emergency Kit", "Hacked? Scammed? Start here", "Step by step actions for the first minutes after a scam, hack, SIM swap or blackmail.",
-     "alert", "Smart tools", build_emergency, "emergency"),
-    ("Scam Quiz", "Train your eye", "Ten real-life scam situations. Decide scam or safe and learn why.",
-     "sparkle", "Smart tools", build_quiz, "quiz"),
     ("Guardian Audit", "Full check in one tap", "Scans a folder, your open ports and your setup, then grades your phone.",
      "shield", "Smart tools", build_audit, "audit"),
     ("AI Analyst", "Ask about anything", "An AI analyst reviews a message, link, email or log and tells you what to do.",
@@ -3229,22 +2786,78 @@ TOOLS = [
      "chat", "Scams & phishing", build_scam, "scam"),
     ("Link Unmasker", "Where does it really go?", "Follows a short link hop by hop and reveals the final destination safely.",
      "link", "Scams & phishing", build_unmask, "unmask"),
-    ("APK Inspector", "Check before installing", "Looks inside an APK file for dangerous permissions, missing signature and dropper tricks.",
-     "docwarn", "Device & apps", build_apkcheck, "apkcheck"),
+    ("Lookalike Domains", "Fake brand sites", "Detects typo, look-alike letter and punycode domains that imitate banks and brands.",
+     "alert", "Scams & phishing", build_lookalike, "lookalike"),
+    ("Hidden Text", "Invisible tricks", "Reveals zero-width, reversed and look-alike characters hidden in text.",
+     "search", "Scams & phishing", build_hidden, "hidden"),
+    ("Email Headers", "Spot fake emails", "Reads the hidden headers of an email to expose spoofed senders.",
+     "mail", "Scams & phishing", build_email, "email"),
+    ("Password Leak", "Was it breached?", "Checks whether a password appeared in known data breaches.",
+     "alert", "Accounts & passwords", build_leak, "leak"),
+    ("Password Tools", "Rate and generate", "Rates password strength and generates strong passwords and passphrases.",
+     "key", "Accounts & passwords", build_passwords, "passwords"),
+    ("Encrypted Vault", "Local password manager", "Stores your passwords encrypted on this device.",
+     "vault", "Accounts & passwords", build_vault, "vault"),
+    ("2FA Codes", "Authenticator", "Live two-factor codes (TOTP) for your accounts, stored encrypted on this phone.",
+     "clock", "Accounts & passwords", build_totp, "totp"),
+    ("Secure Notes", "Private notes", "Notes encrypted with a master password. Only you can read them.",
+     "note", "Accounts & passwords", build_notes, "notes"),
+    ("Secrets Finder", "Keys left in files", "Finds API keys, tokens and passwords forgotten inside files.",
+     "search", "Files & privacy", build_secrets, "secrets"),
     ("File Hash + VT", "Check before opening", "Computes a file fingerprint and looks it up on VirusTotal.",
      "hash", "Files & privacy", build_hash, "hash"),
+    ("Checksum Verify", "Was it tampered with?", "Proves a downloaded file matches the hash the developer published.",
+     "check", "Files & privacy", build_checksum, "checksum"),
     ("Disguised Files", "Fake extensions", "Finds programs pretending to be photos or documents.",
      "docwarn", "Files & privacy", build_disguised, "disguised"),
-    ("App Auditor", "Risky permissions", "Ranks installed apps by dangerous permissions (Android).",
-     "shield", "Device & apps", build_apps, "apps"),
+    ("File Locker", "Encrypt a file", "Locks a file with a password so only you can open it.",
+     "lock", "Files & privacy", build_locker, "locker"),
+    ("Metadata Cleaner", "Strip EXIF and GPS", "Removes hidden camera and location data from a photo.",
+     "sparkle", "Files & privacy", build_metadata, "metadata"),
+    ("Photo Inspector", "Camera, time, location", "Shows what a photo reveals: camera, time and GPS position.",
+     "camera", "Files & privacy", build_photo, "photo"),
+    ("Site Inspector", "HTTPS and headers", "Grades a website's certificate and security headers.",
+     "globe", "Network & web", build_site, "site"),
+    ("Port Check", "Open doors on your LAN", "Finds risky open ports on your router, camera or PC (your own network only).",
+     "radar", "Network & web", build_lan, "lan"),
     ("DNS Guard", "Is your Wi-Fi lying?", "Compares your network's DNS answers with encrypted DNS to catch redirection.",
      "radar", "Network & web", build_dns, "dns"),
+    ("App Auditor", "Risky permissions", "Ranks installed apps by dangerous permissions (Android).",
+     "shield", "Device & apps", build_apps, "apps"),
+    ("Decoder Lab", "Base64, hex, JWT", "Decodes hidden strings, reads tokens and hashes text.",
+     "code", "Network & web", build_decoder, "decoder"),
     ("Phone Number Check", "Unknown caller?", "Checks a number for premium ranges, callback traps and fake patterns. Never looks up the owner.",
      "chat", "Social & identity", build_phone, "phone"),
+    ("Profile Red Flags", "Fake or scam account?", "Tick what you notice about a profile that contacted you and get a risk score.",
+     "alert", "Social & identity", build_profile_flags, "profile"),
+    ("Privacy Self-Audit", "How exposed are you?", "A checklist of social media privacy settings with a score for your own accounts.",
+     "lock", "Social & identity", build_privacy, "privacy"),
+    ("Impersonation Help", "Fake you or hacked", "Step by step report and recovery guides for Facebook, Instagram, WhatsApp, X, TikTok and Telegram.",
+     "shield", "Social & identity", build_impersonation, "impersonation"),
+    ("Family Code Word", "Beat voice cloning", "Makes a secret spoken code word so AI voice and video scams cannot fool your family.",
+     "key", "Social & identity", build_safeword, "safeword"),
+    ("Email Headers", "Is the sender forged?", "Reads raw email headers and flags failed SPF, DKIM, DMARC and fake display names.",
+     "mail", "Scams & phishing", build_headers, "headers"),
+    ("APK Inspector", "Check before installing", "Looks inside an APK file for dangerous permissions, missing signature and dropper tricks.",
+     "docwarn", "Device & apps", build_apkcheck, "apkcheck"),
+    ("Job Scam Check", "Fake job offer?", "Tick the warning signs of an online job offer and get a scam score.",
+     "alert", "Scams & phishing", build_job, "jobscam"),
+    ("Shop Scam Check", "Fake online shop?", "Tick the warning signs of an unknown shop or page before paying.",
+     "alert", "Scams & phishing", build_shop, "shopscam"),
     ("Wi-Fi Guard", "Is this Wi-Fi safe?", "Tick what you see on a public network and get a risk score.",
      "radar", "Network & web", build_wifi, "wifiguard"),
     ("Link Cleaner", "Strip trackers", "Removes tracking parts from a link and warns about hidden redirects.",
      "link", "Files & privacy", build_cleaner, "cleaner"),
+    ("Text Redactor", "Hide private data", "Masks emails, phones, cards, IDs and IPs before you share text or ask an AI.",
+     "note", "Files & privacy", build_redactor, "redactor"),
+    ("Card Number Check", "Is the card valid?", "Checks a card number's check digit and brand offline. Nothing is stored.",
+     "key", "Accounts & passwords", build_card, "cardcheck"),
+    ("Crypto Address Check", "Safe wallet address?", "Validates a wallet address and detects address poisoning.",
+     "hash", "Scams & phishing", build_crypto, "crypto"),
+    ("Emergency Kit", "Hacked? Scammed? Start here", "Step by step actions for the first minutes after a scam, hack, SIM swap or blackmail.",
+     "alert", "Smart tools", build_emergency, "emergency"),
+    ("Scam Quiz", "Train your eye", "Ten real-life scam situations. Decide scam or safe and learn why.",
+     "sparkle", "Smart tools", build_quiz, "quiz"),
     ("Settings", "Keys and password", "VirusTotal key, app password and file access.",
      "cog", "Settings", build_settings, "settings"),
 ]
@@ -3320,7 +2933,7 @@ class LoginScreen(Screen):
         logo_row.add_widget(Widget())
         col.add_widget(logo_row)
         col.add_widget(Txt("GUBA", size=38, bold=True, halign="center"))
-        col.add_widget(Txt(paint("S H I E L D", "cyan", True), size=13, halign="center"))
+        col.add_widget(Txt(paint("D E F E N S E", "cyan", True), size=13, halign="center"))
         col.add_widget(Widget(size_hint_y=None, height=dp(4)))
         col.add_widget(Txt(i18n.tr(greeting()) + ". " + i18n.tr("Let's protect this phone." if self.first_run else "Welcome back."),
                            size=15, color=MUTED, halign="center"))
@@ -3425,8 +3038,8 @@ class ToolTile(ButtonBehavior, Card):
             self._fc.rgba = SURFACE_HI if self.state == "down" else self.fill
 
 
-QUICK_ACTIONS = [("Spyware Hunter", "radar", "spy"), ("Virus Scan", "shield", "virus"),
-                 ("Spam Shield", "chat", "spam"), ("Live Shield", "alert", "live")]
+QUICK_ACTIONS = [("Scam Check", "chat", "scam"), ("2FA Codes", "clock", "totp"),
+                 ("Passwords", "key", "passwords"), ("Site Check", "globe", "site")]
 
 
 class HomeScreen(Screen):
@@ -3442,7 +3055,7 @@ class HomeScreen(Screen):
         titles = BoxLayout(orientation="vertical", spacing=dp(2))
         self.hello = Txt(greeting(), size=12, color=MUTED)
         titles.add_widget(self.hello)
-        titles.add_widget(Txt("GUBA Shield", size=22, bold=True))
+        titles.add_widget(Txt("GUBA Defense", size=22, bold=True))
         head.add_widget(titles)
         gear = IconButton("cog", px=44, colors=(SURFACE_HI, SURFACE_HI), pos_hint={"center_y": .5})
         gear.bind(on_release=lambda *_: open_tool(SETTINGS_TOOL))
@@ -3627,7 +3240,7 @@ class LazyManager(ScreenManager):
 
 
 class GubaApp(App):
-    title = "GUBA Shield"
+    title = "GUBA Defense"
 
     def make_screens(self, with_login: bool) -> ScreenManager:
         sm = LazyManager(lambda i, n: ToolScreen(TOOLS[i], i, self.go_home, name=n),
